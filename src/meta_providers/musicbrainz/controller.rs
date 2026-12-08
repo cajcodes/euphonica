@@ -5,11 +5,7 @@ extern crate bson;
 
 use musicbrainz_rs::{
     client::MusicBrainzClient,
-    entity::{
-        artist::*,
-        recording::{Recording, RecordingSearchQuery},
-        release::*,
-    },
+    entity::{artist::*, artist_credit::ArtistCredit, recording::Recording, release::*},
     error::Error as MBError,
     prelude::*,
 };
@@ -96,13 +92,10 @@ impl MetadataProvider for MusicBrainzWrapper {
             // TODO: use multiple ORed artist clauses instead.
             println!("[MusicBrainz] Searching release with title = {title} and artist = {artist}");
             self.last_request_time = SystemTime::now();
-            match Release::search(
-                ReleaseSearchQuery::query_builder()
-                    .release(title)
-                    .and()
-                    .artist(artist)
-                    .build(),
-            )
+            match Release::search(search_param(&[
+                lucene_phrase("release", title),
+                lucene_phrase("artist", artist),
+            ]))
             .with_artist_credits()
             .execute_with_client(&self.client)
             {
@@ -185,45 +178,37 @@ impl MetadataProvider for MusicBrainzWrapper {
                     "[MusicBrainz] Fetching artist with name = {} and example song {}",
                     &key.name, &example_song.file
                 );
-                let mut recording_query = RecordingSearchQuery::query_builder();
-                recording_query
-                    .recording(&get_title_from_mpd_song(example_song.as_ref()))
-                    .artist_name(&key.name);
+                let mut clauses = vec![
+                    lucene_phrase("recording", &get_title_from_mpd_song(example_song.as_ref())),
+                    lucene_phrase("artistname", &key.name),
+                ];
                 if let Some(album_mbid) = example_song.album_mbid.as_deref() {
-                    recording_query.reid(album_mbid);
+                    clauses.push(lucene_phrase("reid", album_mbid));
                 } else if let Some(album) = example_song.album.as_deref() {
-                    recording_query.release(album);
+                    clauses.push(lucene_phrase("release", album));
                 }
 
+                self.last_request_time = SystemTime::now();
                 let mb_artist;
-                match Recording::search(recording_query.build())
+                match Recording::search(search_param(&clauses))
                     .with_url_relations()
                     .execute_with_client(&self.client)
                 {
                     Ok(found_recordings) => {
                         if let Some(recording) = found_recordings.entities.into_iter().next() {
-                            let lower_name = key.name.to_lowercase();
                             // First, try looking in the credited artists of this example song
                             mb_artist = recording
-                                    .artist_credit
-                                    .and_then(|vec| {
-                                        vec.into_iter()
-                                            .map(|cred| cred.artist)
-                                            .find(|a| a.name.to_lowercase().contains(&lower_name))
-                                    })
-                                    .or_else(|| {
-                                        eprintln!("[MusicBrainz] artist not found in example song's credits; looking in first found release.");
-                                        // Failing that, look in the first Release's credited artists
-                                        recording
-                                            .releases
-                                            .and_then(|vec| vec.into_iter().next())
-                                            .and_then(|release| release.artist_credit)
-                                            .and_then(|vec| {
-                                                vec.into_iter().map(|cred| cred.artist).find(|a| {
-                                                    a.name.to_lowercase().contains(&lower_name)
-                                                })
-                                            })
-                                    });
+                                .artist_credit
+                                .and_then(|credits| find_credited_artist(credits, &key.name))
+                                .or_else(|| {
+                                    eprintln!("[MusicBrainz] artist not found in example song's credits; looking in first found release.");
+                                    // Failing that, look in the first Release's credited artists
+                                    recording
+                                        .releases
+                                        .and_then(|vec| vec.into_iter().next())
+                                        .and_then(|release| release.artist_credit)
+                                        .and_then(|credits| find_credited_artist(credits, &key.name))
+                                });
                         } else {
                             mb_artist = None;
                         }
@@ -253,5 +238,110 @@ impl MetadataProvider for MusicBrainzWrapper {
     /// MusicBrainz does not provide lyrics.
     fn get_lyrics(&mut self, _key: &mpd::Song) -> MetadataResult<Option<models::Lyrics>> {
         Ok(None)
+    }
+}
+
+/// A Lucene phrase clause for a MusicBrainz search, with quotes and backslashes in the
+/// value escaped.
+fn lucene_phrase(field: &str, value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{field}:\"{escaped}\"")
+}
+
+/// The `query` parameter for a MusicBrainz search, with every clause required.
+/// musicbrainz_rs appends it to the request URL as-is, so it is percent-encoded here:
+/// otherwise an `&` in a name would end the parameter.
+fn search_param(clauses: &[String]) -> String {
+    format!("query={}", urlencoding::encode(&clauses.join(" AND ")))
+}
+
+/// The credited artist named `name`, ignoring case. Falls back to the first credit whose
+/// name contains it, so a credit like "Kai Rivers" can't win over an exact "Kai".
+fn find_credited_artist(credits: Vec<ArtistCredit>, name: &str) -> Option<Artist> {
+    let name = name.to_lowercase();
+    let exact = credits.iter().position(|credit| {
+        credit.name.to_lowercase() == name || credit.artist.name.to_lowercase() == name
+    });
+    let index = exact.or_else(|| {
+        credits
+            .iter()
+            .position(|credit| credit.artist.name.to_lowercase().contains(&name))
+    })?;
+    credits.into_iter().nth(index).map(|credit| credit.artist)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decoded `query` parameter of the URL musicbrainz_rs would request.
+    fn sent_query(param: String) -> String {
+        let url = Recording::search(param)
+            .as_api_request(&MusicBrainzClient::default())
+            .url;
+        let params: Vec<&str> = url.split_once('?').unwrap().1.split('&').collect();
+        let queries: Vec<&str> = params
+            .iter()
+            .filter_map(|p| p.strip_prefix("query="))
+            .collect();
+        assert_eq!(queries.len(), 1, "{url}");
+        for p in &params {
+            assert!(p.contains('='), "stray parameter {p:?} in {url}");
+        }
+        urlencoding::decode(queries[0]).unwrap().into_owned()
+    }
+
+    #[test]
+    fn test_search_sends_every_clause() {
+        let clauses = [
+            lucene_phrase("recording", "Naked as We Came"),
+            lucene_phrase("artistname", "Iron & Wine"),
+            lucene_phrase("release", "Our Endless Numbered Days"),
+        ];
+        assert_eq!(
+            sent_query(search_param(&clauses)),
+            r#"recording:"Naked as We Came" AND artistname:"Iron & Wine" AND release:"Our Endless Numbered Days""#
+        );
+    }
+
+    #[test]
+    fn test_search_escapes_quotes_and_url_characters() {
+        let clauses = [
+            lucene_phrase("recording", r#"Say "Hi" #1 + 50% \ more?"#),
+            lucene_phrase("artistname", "AC/DC"),
+        ];
+        assert_eq!(
+            sent_query(search_param(&clauses)),
+            r#"recording:"Say \"Hi\" #1 + 50% \\ more?" AND artistname:"AC/DC""#
+        );
+    }
+
+    fn credits(names: &[(&str, &str)]) -> Vec<ArtistCredit> {
+        serde_json::from_value(serde_json::Value::Array(
+            names
+                .iter()
+                .map(|(credited, id)| {
+                    serde_json::json!({
+                        "name": credited,
+                        "joinphrase": "",
+                        "artist": {"id": id, "name": credited, "sort-name": credited},
+                    })
+                })
+                .collect(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_find_credited_artist_prefers_an_exact_name() {
+        let found = |name| {
+            find_credited_artist(credits(&[("Kai Rivers", "a"), ("Kai", "b")]), name)
+                .map(|artist| artist.id)
+        };
+        assert_eq!(found("kai").as_deref(), Some("b"));
+        assert_eq!(found("Kai Rivers").as_deref(), Some("a"));
+        // No exact credit: keep the old substring fallback.
+        assert_eq!(found("Rivers").as_deref(), Some("a"));
+        assert_eq!(found("Low Tide"), None);
     }
 }
